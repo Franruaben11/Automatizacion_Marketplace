@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marketplace Copiloto</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>Marketplace Copiloto</h1>
+        <p class="subtitle">Solo local · 127.0.0.1:8000</p>
+      </div>
+      <span id="modeBadge" class="badge badge-off">OFF</span>
+    </header>
+
+    <div id="killBanner" class="kill-banner hidden">
+      <div class="kill-title">KILL SWITCH ACTIVADO</div>
+      <div id="killReason" class="kill-reason"></div>
+      <button id="resetKillBtn" class="btn-danger" type="button">
+        Revisé mi cuenta · Limpiar Kill Switch
+      </button>
+    </div>
+
+    <section class="card">
+      <div class="row-toggle">
+        <div>
+          <div class="label">Extensión activa</div>
+          <div class="hint">Solo en facebook.com/messages/*</div>
+        </div>
+        <label class="switch">
+          <input id="toggleEnabled" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="row-toggle">
+        <div>
+          <div class="label">Modo Dry-Run (borrador)</div>
+          <div class="hint">Inserta texto sin apretar Enviar</div>
+        </div>
+        <label class="switch">
+          <input id="toggleDryRun" type="checkbox" checked />
+          <span class="slider slider-amber"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card metrics">
+      <div class="metric">
+        <span class="metric-label">Backend local</span>
+        <span id="backendStatus" class="metric-value dot-loading">Verificando...</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Horario (08:00–23:30)</span>
+        <span id="hoursStatus" class="metric-value">—</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Envíos última hora</span>
+        <span id="rateStatus" class="metric-value">0 / 15</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Pausa aleatoria (45–150s)</span>
+        <span id="cooldownStatus" class="metric-value">Lista</span>
+      </div>
+    </section>
+
+    <footer class="status-box">
+      <div class="status-title">Estado actual</div>
+      <div id="lastStatus" class="status-text">Cargando...</div>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
