@@ -152,6 +152,23 @@ class BackendIntegrationTests(unittest.TestCase):
                 self.assertEqual(del_res.status_code, 200)
                 self.assertFalse(db.is_chat_processed("chat_wave", db_path=self.test_db))
 
+                # 6. dry_run=True NO debe guardar en SQLite, permitiendo luego enviar con dry_run=False
+                r_dry = client.post(
+                    "/reply",
+                    json={"chat_id": "chat_wave", "raw_text": "Prueba dry run", "dry_run": True},
+                )
+                self.assertEqual(r_dry.status_code, 200)
+                self.assertEqual(r_dry.headers.get("X-Chat-Status"), "dry_run")
+                self.assertFalse(db.is_chat_processed("chat_wave", "Prueba dry run", self.test_db))
+
+                r_live = client.post(
+                    "/reply",
+                    json={"chat_id": "chat_wave", "raw_text": "Prueba dry run", "dry_run": False},
+                )
+                self.assertEqual(r_live.status_code, 200)
+                self.assertEqual(r_live.headers.get("X-Chat-Status"), "processed")
+                self.assertTrue(db.is_chat_processed("chat_wave", "Prueba dry run", self.test_db))
+
     def test_validation_rejects_blank_inputs(self) -> None:
         with TestClient(main.app) as client:
             res = client.post("/reply", json={"chat_id": "   ", "raw_text": "hola"})

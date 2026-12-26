@@ -16,6 +16,10 @@ class ReplyRequest(BaseModel):
         min_length=1,
         description="Texto crudo extraído del chat abierto (publicación + mensajes).",
     )
+    dry_run: bool = Field(
+        default=False,
+        description="Si es True (Modo Dry-Run), genera el borrador sin registrar el chat en SQLite.",
+    )
 
     @field_validator("chat_id", "raw_text")
     @classmethod

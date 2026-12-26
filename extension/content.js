@@ -18,19 +18,30 @@
   const LOG_PREFIX = "[Marketplace Copiloto]";
   const SCAN_INTERVAL_MS = 3000;
   const USER_TYPING_GRACE_MS = 15000;
-  const MESSAGE_BATCH_WAIT_MS = 60000; // Espera 60s tras el último mensaje del comprador para agrupar ráfagas
+  const MESSAGE_BATCH_WAIT_MS = 60000; // Espera 60s tras mensajes recientes del comprador para agrupar ráfagas
+  const OLD_CHAT_SETTLE_MS = 6000;     // Pausa breve de lectura si el chat ya llevaba >=2 min esperando
+  const AUTO_NAV_SETTLE_MS = 4000;     // Tiempo de carga del DOM tras abrir un chat de la lista lateral
+  const CDI_LISTING_REGEX = /\bcdi(?=\b|\d)|2382c2|2379c2|2380c2/i;
 
   let isProcessingQueue = false;
   let killSwitchHalted = false;
   let lastUserTypingAt = 0;
   let internalMutationInProgress = false;
   let lastReportedStatus = "";
+  let lastReportedQueueSummary = "";
+  let lastAutoNavAt = 0;
 
   // Cola estricta FIFO de a 1 chat por vez (deduplicada por chat_id + contenido del turno)
   const pendingQueue = [];
   const handledSignatures = new Set();
   // Debounce por chat: chatId -> { signature, lastChangeAt }
   const chatDebounceState = new Map();
+  // Chats abiertos desde la lista lateral cuyo último mensaje ya tenía >= 2 min de antigüedad
+  const preAgedChatIds = new Set();
+  // Firmas de ítems laterales ya visitados/revisados (chatId::textoLateral) para no re-abrir en bucle
+  const visitedSidebarSignatures = new Set();
+  // Chats ya confirmados como respondidos en esta sesión (chatId -> texto lateral al responder)
+  const answeredSidebarByChatId = new Map();
 
   function buildTurnSignature(chatId, rawText) {
     return `${chatId}::${normalizeSpace(rawText).toLowerCase()}`;
@@ -59,21 +70,31 @@
   function evaluateBatchDebounce(chatId, turnSignature, mainEl) {
     const now = Date.now();
     if (isBuyerTypingIndicatorVisible(mainEl)) {
+      preAgedChatIds.delete(chatId);
       chatDebounceState.set(chatId, { signature: turnSignature, lastChangeAt: now });
       return { ready: false, remainingSec: Math.ceil(MESSAGE_BATCH_WAIT_MS / 1000), buyerTyping: true };
     }
 
     const entry = chatDebounceState.get(chatId);
-    if (!entry || entry.signature !== turnSignature) {
+    if (!entry) {
+      chatDebounceState.set(chatId, { signature: turnSignature, lastChangeAt: now });
+      const waitMs = preAgedChatIds.has(chatId) ? OLD_CHAT_SETTLE_MS : MESSAGE_BATCH_WAIT_MS;
+      return { ready: false, remainingSec: Math.ceil(waitMs / 1000), buyerTyping: false };
+    }
+
+    if (entry.signature !== turnSignature) {
+      // Llegó un mensaje nuevo en vivo mientras el chat estaba abierto -> siempre esperar 60s completos
+      preAgedChatIds.delete(chatId);
       chatDebounceState.set(chatId, { signature: turnSignature, lastChangeAt: now });
       return { ready: false, remainingSec: Math.ceil(MESSAGE_BATCH_WAIT_MS / 1000), buyerTyping: false };
     }
 
+    const requiredWaitMs = preAgedChatIds.has(chatId) ? OLD_CHAT_SETTLE_MS : MESSAGE_BATCH_WAIT_MS;
     const elapsed = now - entry.lastChangeAt;
-    if (elapsed < MESSAGE_BATCH_WAIT_MS) {
+    if (elapsed < requiredWaitMs) {
       return {
         ready: false,
-        remainingSec: Math.max(1, Math.ceil((MESSAGE_BATCH_WAIT_MS - elapsed) / 1000)),
+        remainingSec: Math.max(1, Math.ceil((requiredWaitMs - elapsed) / 1000)),
         buyerTyping: false,
       };
     }
@@ -81,11 +102,25 @@
     return { ready: true, remainingSec: 0, buyerTyping: false };
   }
 
-  async function reportStatus(message) {
-    const clean = String(message || "").trim();
-    if (!clean || clean === lastReportedStatus) return;
-    lastReportedStatus = clean;
-    await sendBgMessage({ type: "SET_STATUS", message: clean });
+  async function reportStatus(message, queueSummary = null) {
+    const cleanMsg = typeof message === "string" ? message.trim() : "";
+    const cleanSummary = typeof queueSummary === "string" ? queueSummary.trim() : "";
+    const payload = { type: "SET_STATUS" };
+    let changed = false;
+
+    if (cleanMsg && cleanMsg !== lastReportedStatus) {
+      lastReportedStatus = cleanMsg;
+      payload.message = cleanMsg;
+      changed = true;
+    }
+    if (cleanSummary && cleanSummary !== lastReportedQueueSummary) {
+      lastReportedQueueSummary = cleanSummary;
+      payload.queueSummary = cleanSummary;
+      changed = true;
+    }
+    if (changed) {
+      await sendBgMessage(payload);
+    }
   }
 
   function sleep(ms) {
@@ -290,33 +325,59 @@
   // 3. Identificación de chat Marketplace y extracción por accesibilidad
   // ---------------------------------------------------------------------------
 
-  function extractChatId() {
-    const path = location.pathname;
-    const match = path.match(/\/messages\/(?:(e2ee|marketplace)\/)?t\/([^/?#]+)/i);
-    if (match) {
-      const prefix = match[1] ? `fb_${match[1].toLowerCase()}` : "fb_t";
-      return `${prefix}_${match[2]}`;
-    }
-    const mpMatch = path.match(/\/messages\/marketplace\/([^/?#]+)/i);
-    if (mpMatch) {
-      return `fb_mp_${mpMatch[1]}`;
+  function extractChatIdFromHref(href) {
+    if (!href) return null;
+    try {
+      const url = new URL(href, location.origin);
+      const path = url.pathname;
+      const match = path.match(/\/messages\/(?:(e2ee|marketplace)\/)?t\/([^/?#]+)/i);
+      if (match) {
+        const prefix = match[1] ? `fb_${match[1].toLowerCase()}` : "fb_t";
+        return `${prefix}_${match[2]}`;
+      }
+      const mpMatch = path.match(/\/messages\/marketplace\/([^/?#]+)/i);
+      if (mpMatch) {
+        return `fb_mp_${mpMatch[1]}`;
+      }
+    } catch {
+      return null;
     }
     return null;
   }
 
-  function isMarketplaceChat(mainEl) {
+  function extractChatId() {
+    return extractChatIdFromHref(location.href);
+  }
+
+  function isCdiText(text) {
+    return CDI_LISTING_REGEX.test(String(text || ""));
+  }
+
+  /**
+   * Verifica que el chat abierto sea de Marketplace Y corresponda específicamente a un CDI.
+   * Ignora cualquier otra publicación (ej. veleros, impresoras) y chats personales.
+   */
+  function isCdiMarketplaceChat(mainEl) {
     if (!mainEl) return false;
 
-    if (location.pathname.toLowerCase().includes("/marketplace")) {
-      return true;
+    const listingLink = mainEl.querySelector('a[href*="/marketplace/item/"], a[href*="/marketplace/"]');
+    const headerScope = Array.from(
+      mainEl.querySelectorAll('h1, h2, h3, [role="heading"], a[href*="/marketplace/"], [role="button"]')
+    )
+      .slice(0, 24)
+      .map((el) => normalizeSpace(el.textContent))
+      .join(" ");
+
+    const hasCdiTitle =
+      isCdiText(headerScope) || (listingLink && isCdiText(normalizeSpace(listingLink.textContent)));
+
+    if (!hasCdiTitle) {
+      return false;
     }
 
-    // Enlace directo a la publicación de Marketplace dentro del hilo abierto
-    if (mainEl.querySelector('a[href*="/marketplace/"]')) {
-      return true;
-    }
-
-    // Etiquetas de accesibilidad que refieran a Marketplace o publicación
+    // Confirmar además que es un hilo de Marketplace
+    if (location.pathname.toLowerCase().includes("/marketplace")) return true;
+    if (listingLink) return true;
     if (
       mainEl.querySelector(
         '[aria-label*="Marketplace" i], [aria-label*="publicación" i], [aria-label*="listing" i], [aria-label*="View buyer" i], [aria-label*="Ver comprador" i]'
@@ -324,27 +385,345 @@
     ) {
       return true;
     }
-
-    // Encabezados o banner superior del chat abierto
-    const headings = Array.from(mainEl.querySelectorAll('h1, h2, h3, [role="heading"], [role="button"], a'))
-      .slice(0, 20)
-      .map((el) => normalizeSpace(el.textContent))
-      .join(" ");
-
-    if (/marketplace|ver\s+publicaci[oó]n|view\s+listing|view\s+buyer|ver\s+comprador|ver\s+perfil\s+del\s+comprador|\bcdi\b/i.test(headings)) {
+    if (/marketplace|ver\s+publicaci[oó]n|view\s+listing|view\s+buyer|ver\s+comprador|ver\s+perfil\s+del\s+comprador/i.test(headerScope)) {
       return true;
     }
 
-    // En la barra lateral, verificar si el chat seleccionado pertenece a Marketplace
-    const nav = document.querySelector('[role="navigation"]');
-    if (nav) {
-      const selected = nav.querySelector('a[aria-current="page"], [role="row"][aria-selected="true"]');
-      if (selected && /marketplace|\bcdi\b/i.test(normalizeSpace(selected.textContent))) {
+    return true;
+  }
+
+  function extractSidebarAgeMinutes(text) {
+    const s = normalizeSpace(text).toLowerCase();
+    // Ejemplos: "· 25 min", "· 1 h", "· 14 h", "· 2 d", "· 1 sem"
+    const minMatch = s.match(/(?:·|\s)(\d+)\s*min\b/);
+    if (minMatch) return parseInt(minMatch[1], 10);
+    if (/(?:·|\s)\d+\s*(?:h|hr|hrs|hora|horas)\b/.test(s)) return 60;
+    if (/(?:·|\s)\d+\s*(?:d|día|dias|días|sem|w)\b/.test(s)) return 1440;
+    return 0;
+  }
+
+  function isColorUnreadBlueOrIndigo(colorStr) {
+    if (!colorStr) return false;
+    const m = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (!m) return false;
+    const red = parseInt(m[1], 10);
+    const green = parseInt(m[2], 10);
+    const blue = parseInt(m[3], 10);
+    // Cubre azul Messenger (#0084ff / #0866ff) e índigo/violeta (#5b51d8 / #6254e8 / #4f46e5)
+    return blue >= 140 && blue > red + 15 && blue > green + 15;
+  }
+
+  /**
+   * Detecta ÚNICAMENTE el puntito sólido circular de mensaje no leído a la derecha del ítem.
+   * Excluye tildes de Enviado/Entregado (<svg> con <path>) y avatares de Visto (<img>).
+   */
+  function hasUnreadBlueDot(itemEl) {
+    const itemRect = itemEl.getBoundingClientRect();
+    const nodes = itemEl.querySelectorAll("span, div, svg");
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect();
+      const isSmallSquare =
+        r.width >= 6 &&
+        r.width <= 15 &&
+        r.height >= 6 &&
+        r.height <= 15 &&
+        Math.abs(r.width - r.height) <= 2;
+
+      if (!isSmallSquare || r.left <= itemRect.left + itemRect.width * 0.65) {
+        continue;
+      }
+
+      const aria = normalizeSpace(el.getAttribute("aria-label"));
+      if (/\b(?:enviado|entregado|visto|sent|delivered|seen)\b/i.test(aria)) {
+        continue;
+      }
+
+      const tag = el.tagName.toLowerCase();
+      if (tag === "svg") {
+        // Un tilde de enviado usa <path>; el punto sólido de no leído usa solo <circle>
+        if (el.querySelector("path")) continue;
+        const circle = el.querySelector("circle");
+        if (!circle) continue;
+        const cStyle = getComputedStyle(circle);
+        if (isColorUnreadBlueOrIndigo(cStyle.fill) || isColorUnreadBlueOrIndigo(getComputedStyle(el).color)) {
+          return true;
+        }
+        continue;
+      }
+
+      // Para div/span: debe ser un nodo vacío (sin texto ni hijos svg/img) y circular
+      if (el.querySelector("svg, img") || normalizeSpace(el.textContent).length > 0) {
+        continue;
+      }
+      const style = getComputedStyle(el);
+      const radiusPx = parseFloat(style.borderTopLeftRadius) || 0;
+      const isCircular = style.borderRadius.includes("%") || radiusPx >= Math.min(r.width, r.height) * 0.4;
+      if (isCircular && isColorUnreadBlueOrIndigo(style.backgroundColor)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isSidebarItemPending(linkEl, itemChatId = null) {
+    const rowContainer = linkEl.closest('[role="row"]') || linkEl;
+    const text = normalizeSpace(rowContainer.textContent);
+    if (!text) return false;
+
+    // 0. Descartar inmediatamente chats que ya confirmamos respondidos con esta misma vista previa
+    if (itemChatId && answeredSidebarByChatId.get(itemChatId) === text.toLowerCase()) {
+      return false;
+    }
+
+    // 1. Descartar si la vista previa indica que el último mensaje fue nuestro
+    if (/(?:^|\s)(?:t[uú]:|vos:|you:|enviaste\b|you\s+sent\b)/i.test(text)) {
+      return false;
+    }
+
+    const ariaCombined = [
+      rowContainer.getAttribute("aria-label") || "",
+      linkEl.getAttribute("aria-label") || "",
+      ...Array.from(rowContainer.querySelectorAll("[aria-label]")).map((el) => el.getAttribute("aria-label") || ""),
+    ].join(" ");
+
+    // 2. Descartar si la fila tiene ícono de recibo de envío/lectura nuestro (Enviado / Entregado / Visto por)
+    if (/\b(?:enviado|entregado|visto\s+por|sent|delivered|seen\s+by)\b/i.test(ariaCombined)) {
+      return false;
+    }
+
+    // 3. Señal positiva A: etiqueta de accesibilidad explícita de no leído
+    if (/no\s+le[ií]do|unread|marcar\s+como\s+le[ií]do|mark\s+as\s+read/i.test(ariaCombined)) {
+      return true;
+    }
+
+    // 4. Señal positiva B: frase explícita de Facebook Marketplace ("está esperando tu respuesta")
+    if (/est[aá]\s+esperando\s+tu\s+resp|waiting\s+for\s+your\s+reply/i.test(text)) {
+      return true;
+    }
+
+    // 5. Señal positiva C: puntito circular sólido azul/índigo de no leído a la derecha
+    if (hasUnreadBlueDot(rowContainer)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function rememberAnsweredChatInSidebar(chatId) {
+    if (!chatId) return;
+    const links = Array.from(
+      document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/messages/marketplace/t/"]')
+    );
+    for (const link of links) {
+      if (extractChatIdFromHref(link.href) === chatId) {
+        const rowContainer = link.closest('[role="row"]') || link;
+        const itemText = normalizeSpace(rowContainer.textContent).toLowerCase();
+        if (itemText) {
+          answeredSidebarByChatId.set(chatId, itemText);
+          visitedSidebarSignatures.add(`${chatId}::${itemText}`);
+        }
+        return;
+      }
+    }
+  }
+
+  function isInLeftSidebarGeometry(el) {
+    if (!isElementVisible(el)) return false;
+    const r = el.getBoundingClientRect();
+    // La columna izquierda de Marketplace ocupa aprox. x=0..460px y cada fila mide >=44px de alto
+    return r.left < 420 && r.right < 560 && r.width >= 140 && r.height >= 44 && r.top >= 50;
+  }
+
+  function clickSidebarElement(targetEl) {
+    targetEl.scrollIntoView({ block: "nearest" });
+    const opts = { bubbles: true, cancelable: true, view: window };
+    targetEl.dispatchEvent(new MouseEvent("mousedown", opts));
+    targetEl.dispatchEvent(new MouseEvent("mouseup", opts));
+    targetEl.click();
+  }
+
+  /**
+   * Busca en la lista lateral de Marketplace todos los chats pendientes de CDI (de arriba hacia abajo).
+   * Ignora por completo chats personales y publicaciones que no sean CDI.
+   */
+  function scanPendingCdiSidebar(currentChatId) {
+    const mainEl = findActiveMain();
+    const rawGrid = mainEl ? findMessageContainer(mainEl).container : null;
+    // Solo excluir el grid de mensajes si realmente está en la columna central (no si cayó al fallback mainEl)
+    const centerMessageGrid =
+      rawGrid && rawGrid !== mainEl && rawGrid.getBoundingClientRect().left > 240 ? rawGrid : null;
+
+    const stats = { total: 0, cdi: 0, pending: 0 };
+    const candidates = [];
+    const seenKeys = new Set();
+
+    // Pasada 1: enlaces directos <a href="/messages/.../t/...">
+    const links = Array.from(
+      document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/messages/marketplace/t/"]')
+    ).filter((a) => {
+      if (!isInLeftSidebarGeometry(a)) return false;
+      if (centerMessageGrid && centerMessageGrid.contains(a)) return false;
+      return true;
+    });
+
+    for (const link of links) {
+      const itemChatId = extractChatIdFromHref(link.href);
+      if (!itemChatId || seenKeys.has(itemChatId)) continue;
+      seenKeys.add(itemChatId);
+      stats.total += 1;
+
+      const rowContainer = link.closest('[role="row"]') || link;
+      const itemText = normalizeSpace(rowContainer.textContent);
+      if (!isCdiText(itemText)) continue;
+      stats.cdi += 1;
+
+      const isCurrent =
+        itemChatId === currentChatId ||
+        link.getAttribute("aria-current") === "page" ||
+        rowContainer.getAttribute("aria-selected") === "true";
+      if (isCurrent) continue;
+
+      if (!isSidebarItemPending(link, itemChatId)) continue;
+      stats.pending += 1;
+
+      const sidebarSig = `${itemChatId}::${itemText.toLowerCase()}`;
+      if (visitedSidebarSignatures.has(sidebarSig)) continue;
+
+      candidates.push({
+        clickTarget: link,
+        itemChatId,
+        sidebarSig,
+        ageMin: extractSidebarAgeMinutes(itemText),
+        label: itemText.slice(0, 48),
+      });
+    }
+
+    // Pasada 2 (fallback accesibilidad): filas [role="row"] o [role="link"] en la columna izquierda sin <a href>
+    if (candidates.length === 0 && stats.total === 0) {
+      const leftRows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')).filter((row) => {
+        if (!isInLeftSidebarGeometry(row)) return false;
+        if (row.querySelector('[role="row"]')) return false;
+        if (centerMessageGrid && centerMessageGrid.contains(row)) return false;
+        return true;
+      });
+
+      for (const row of leftRows) {
+        const itemText = normalizeSpace(row.textContent);
+        if (!itemText || itemText.length < 6) continue;
+        const rowKey = `row::${itemText.toLowerCase()}`;
+        if (seenKeys.has(rowKey)) continue;
+        seenKeys.add(rowKey);
+        stats.total += 1;
+
+        if (!isCdiText(itemText)) continue;
+        stats.cdi += 1;
+
+        if (row.getAttribute("aria-selected") === "true") continue;
+        if (row.querySelector('a[aria-current="page"]')) continue;
+        if (!isSidebarItemPending(row)) continue;
+        stats.pending += 1;
+
+        if (visitedSidebarSignatures.has(rowKey)) continue;
+
+        const innerLink = row.querySelector('a[href*="/messages/"], [role="link"], [role="button"]');
+        const itemChatId = innerLink && innerLink.href ? extractChatIdFromHref(innerLink.href) : null;
+        if (itemChatId && itemChatId === currentChatId) continue;
+
+        candidates.push({
+          clickTarget: innerLink || row,
+          itemChatId,
+          sidebarSig: rowKey,
+          ageMin: extractSidebarAgeMinutes(itemText),
+          label: itemText.slice(0, 48),
+        });
+      }
+    }
+
+    return { nextItem: candidates[0] || null, pendingReadyCount: candidates.length, stats };
+  }
+
+  async function tryOpenNextPendingCdiChat(stateEnv) {
+    const { state, withinActiveHours, recentCount, maxPerHour, cooldownRemainingSec } = stateEnv;
+    if (!state.enabled || !state.autoQueueCdi || state.killSwitchTriggered) return false;
+
+    const currentChatId = extractChatId();
+    const { nextItem, pendingReadyCount, stats } = scanPendingCdiSidebar(currentChatId);
+    const summaryText = nextItem
+      ? `${pendingReadyCount} CDI sin leer · Próx: ${nextItem.label.split("·")[0].trim()}`
+      : `0 pendientes (izq=${stats.total}, CDI=${stats.cdi}, noLeidos=${stats.pending})`;
+
+    if (!withinActiveHours) {
+      await reportStatus("Fuera de horario activo (08:00–23:30).", summaryText);
+      return true;
+    }
+    if (recentCount >= maxPerHour) {
+      await reportStatus(`Tope horario alcanzado (${recentCount}/${maxPerHour}).`, summaryText);
+      return true;
+    }
+
+    const now = Date.now();
+    if (now - lastAutoNavAt < AUTO_NAV_SETTLE_MS) return true;
+
+    if (cooldownRemainingSec > 0) {
+      await reportStatus(
+        `Cola CDI: pausa antibloqueo (${cooldownRemainingSec}s) antes del próximo chat...`,
+        summaryText
+      );
+      return true;
+    }
+
+    // Si el usuario estuvo tipeando o hay un borrador sin enviar en el editor, NO cambiar de chat
+    const mainEl = findActiveMain();
+    if (mainEl) {
+      const editor = findLexicalEditor(mainEl);
+      if (editor && normalizeSpace(editor.textContent).length > 0) {
+        await reportStatus(
+          state.dryRun
+            ? "Dry-Run: borrador en editor. Apretá Enter o borralo para pasar al próximo CDI."
+            : "Borrador en editor — pausado antes de cambiar de chat.",
+          summaryText
+        );
+        return true;
+      }
+      if (Date.now() - lastUserTypingAt < USER_TYPING_GRACE_MS) {
+        await reportStatus("Usuario tipeando — pausado antes de cambiar de chat.", summaryText);
         return true;
       }
     }
 
-    return false;
+    if (!nextItem) {
+      await reportStatus(
+        `Cola CDI: 0 pendientes visibles (izq=${stats.total}, CDI=${stats.cdi}, noLeidos=${stats.pending}).`,
+        summaryText
+      );
+      return true;
+    }
+
+    visitedSidebarSignatures.add(nextItem.sidebarSig);
+    if (nextItem.itemChatId) {
+      if (nextItem.ageMin >= 2) {
+        preAgedChatIds.add(nextItem.itemChatId);
+      } else {
+        preAgedChatIds.delete(nextItem.itemChatId);
+      }
+    }
+
+    lastAutoNavAt = Date.now();
+    await reportStatus(`Cola CDI: abriendo ${nextItem.label}...`, summaryText);
+    console.info(LOG_PREFIX, "Abriendo siguiente chat pendiente CDI:", {
+      chatId: nextItem.itemChatId,
+      ageMin: nextItem.ageMin,
+      label: nextItem.label,
+      stats,
+    });
+
+    internalMutationInProgress = true;
+    try {
+      clickSidebarElement(nextItem.clickTarget);
+    } finally {
+      internalMutationInProgress = false;
+    }
+    return true;
   }
 
   const SYSTEM_ROW_PATTERNS = [
@@ -356,6 +735,8 @@
     /ver\s+perfil\s+del\s+comprador/i,
     /started\s+this\s+chat/i,
     /view\s+buyer\s+profile/i,
+    /est[aá]\s+esperando\s+tu\s+respuesta/i,
+    /waiting\s+for\s+your\s+reply/i,
   ];
 
   const QUICK_REPLY_PATTERNS = [
@@ -872,8 +1253,8 @@
         }
 
         const mainEl = findActiveMain();
-        if (!mainEl || !isMarketplaceChat(mainEl)) {
-          await sendBgMessage({ type: "SET_STATUS", message: "Chat actual no es de Marketplace (ignorado)." });
+        if (!mainEl || !isCdiMarketplaceChat(mainEl)) {
+          await sendBgMessage({ type: "SET_STATUS", message: "Chat actual no es de CDI (ignorado)." });
           continue;
         }
 
@@ -928,6 +1309,7 @@
         // Marcar SOLO este estado de conversación (chat_id + rawText) para permitir futuros turnos nuevos
         handledSignatures.add(turnSignature);
         chatDebounceState.delete(targetChatId);
+        preAgedChatIds.delete(targetChatId);
 
         const { data, chatStatus, dryRun } = replyRes;
         if (chatStatus === "duplicate") {
@@ -1032,6 +1414,7 @@
           counted: true,
           statusText: `Mensaje enviado en ${targetChatId}.`,
         });
+        rememberAnsweredChatInSidebar(targetChatId);
       }
     } finally {
       isProcessingQueue = false;
@@ -1061,9 +1444,26 @@
     }
     if (!state.enabled) return;
 
+    // Esperar a que termine de cargar el DOM tras un clic automático de la cola lateral
+    if (Date.now() - lastAutoNavAt < AUTO_NAV_SETTLE_MS) {
+      return;
+    }
+
     const chatId = extractChatId();
+    if (state.autoQueueCdi) {
+      const preview = scanPendingCdiSidebar(chatId);
+      const summaryText = preview.nextItem
+        ? `${preview.pendingReadyCount} CDI · Próx: ${preview.nextItem.label.split("·")[0].trim()}`
+        : `0 pend. (izq=${preview.stats.total}, CDI=${preview.stats.cdi})`;
+      await reportStatus(null, summaryText);
+    }
+
     if (!chatId) {
-      await reportStatus("Abrí un chat de Marketplace para procesar.");
+      if (state.autoQueueCdi) {
+        await tryOpenNextPendingCdiChat(stateEnv);
+      } else {
+        await reportStatus("Abrí un chat de CDI en Marketplace para procesar.");
+      }
       return;
     }
 
@@ -1072,13 +1472,24 @@
       await reportStatus("Esperando que cargue la conversación (role=main)...");
       return;
     }
-    if (!isMarketplaceChat(mainEl)) {
-      await reportStatus("Chat actual no parece de Marketplace (ignorado).");
+    if (!isCdiMarketplaceChat(mainEl)) {
+      if (state.autoQueueCdi) {
+        const opened = await tryOpenNextPendingCdiChat(stateEnv);
+        if (!opened) {
+          await reportStatus("Publicación actual no es de CDI (ignorada).");
+        }
+      } else {
+        await reportStatus("Publicación actual no es de CDI (ignorada).");
+      }
       return;
     }
 
     const convo = extractConversation(mainEl);
     if (!convo.hasMessages || !convo.rawText) {
+      if (state.autoQueueCdi) {
+        const opened = await tryOpenNextPendingCdiChat(stateEnv);
+        if (opened) return;
+      }
       await reportStatus(
         `Sin mensajes en ${chatId} (grids=${convo.debug.gridCount}, rows=${convo.debug.visibleRows}).`
       );
@@ -1086,21 +1497,37 @@
     }
     if (convo.isLastFromSeller) {
       chatDebounceState.delete(chatId);
+      preAgedChatIds.delete(chatId);
+      rememberAnsweredChatInSidebar(chatId);
+      if (state.autoQueueCdi) {
+        const opened = await tryOpenNextPendingCdiChat(stateEnv);
+        if (opened) return;
+      }
       await reportStatus("Último mensaje es del vendedor — sin intervenir.");
       return;
     }
-    if (isUserTyping(mainEl)) {
-      await reportStatus("Usuario tipeando o borrador existente — pausado.");
-      return;
-    }
-
     const turnSignature = buildTurnSignature(chatId, convo.rawText);
     if (handledSignatures.has(turnSignature)) {
       chatDebounceState.delete(chatId);
+      preAgedChatIds.delete(chatId);
+      if (state.autoQueueCdi) {
+        await tryOpenNextPendingCdiChat(stateEnv);
+      }
       return;
     }
 
-    // Ventana de espera de 60s tras el último mensaje del comprador para agrupar múltiples mensajes
+    if (isUserTyping(mainEl)) {
+      const editor = findLexicalEditor(mainEl);
+      const hasDraft = editor && normalizeSpace(editor.textContent).length > 0;
+      await reportStatus(
+        hasDraft && state.dryRun
+          ? "Dry-Run: borrador en editor. Apretá Enter o borralo para continuar."
+          : "Usuario tipeando o borrador pendiente en editor — pausado."
+      );
+      return;
+    }
+
+    // Ventana de espera (60s en mensajes nuevos / 6s en chats que ya llevaban >=2 min esperando)
     const debounce = evaluateBatchDebounce(chatId, turnSignature, mainEl);
     if (!debounce.ready) {
       await reportStatus(
@@ -1127,6 +1554,10 @@
     } else if (message?.type === "STATE_UPDATED") {
       if (message.state && !message.state.killSwitchTriggered) {
         killSwitchHalted = false;
+      }
+      if (message.state?.autoQueueCdi) {
+        // Al activar el recorrido, limpiar memoria de ítems visitados para iniciar un barrido fresco
+        visitedSidebarSignatures.clear();
       }
       if (message.state?.enabled) {
         scanOpenChat();

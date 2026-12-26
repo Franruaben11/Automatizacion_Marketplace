@@ -17,12 +17,14 @@ const NOTIFICATION_ICON = "icons/icon128.png";
 const DEFAULT_STATE = {
   enabled: false,                // Apagada por seguridad hasta activación manual
   dryRun: true,                  // Modo DRY_RUN = true por defecto (obligatorio)
+  autoQueueCdi: false,           // Recorre automáticamente 1 por 1 chats pendientes de CDI
   killSwitchTriggered: false,
   killSwitchReason: "",
   killSwitchAt: "",
   actionTimestamps: [],          // Timestamps (ms) de mensajes/borradores en la última hora
   nextAllowedAt: 0,              // Timestamp (ms) mínimo para procesar el próximo chat
   lastStatus: "Extensión lista (Dry-Run activado).",
+  queueSummary: "Apagada (solo chat abierto)",
   lastChatId: "",
   lastUpdatedAt: "",
 };
@@ -199,6 +201,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             patch.dryRun = message.dryRun;
           }
 
+          if (typeof message.autoQueueCdi === "boolean") {
+            patch.autoQueueCdi = message.autoQueueCdi;
+            patch.queueSummary = message.autoQueueCdi
+              ? "Escaneando columna de Marketplace..."
+              : "Apagada (solo chat abierto)";
+            if (!("enabled" in message)) {
+              patch.lastStatus = message.autoQueueCdi
+                ? "Cola automática de pendientes CDI activada."
+                : "Cola automática de pendientes CDI desactivada (solo chat abierto).";
+            }
+          }
+
           if (typeof message.enabled === "boolean") {
             if (message.enabled && current.killSwitchTriggered) {
               sendResponse({
@@ -256,8 +270,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         case "SET_STATUS": {
+          const patch = {};
           if (typeof message.message === "string" && message.message.trim()) {
-            await setState({ lastStatus: message.message.trim().slice(0, 180) });
+            patch.lastStatus = message.message.trim().slice(0, 180);
+          }
+          if (typeof message.queueSummary === "string" && message.queueSummary.trim()) {
+            patch.queueSummary = message.queueSummary.trim().slice(0, 140);
+          }
+          if (Object.keys(patch).length > 0) {
+            await setState(patch);
           }
           sendResponse({ ok: true });
           return;
@@ -311,7 +332,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ chat_id: chatId, raw_text: rawText }),
+                body: JSON.stringify({
+                  chat_id: chatId,
+                  raw_text: rawText,
+                  dry_run: Boolean(state.dryRun),
+                }),
               },
               35000
             );

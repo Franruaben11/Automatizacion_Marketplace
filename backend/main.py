@@ -117,19 +117,21 @@ async def reply(payload: ReplyRequest, response: Response) -> ReplyResponse:
             logger.exception("Error inesperado llamando a Gemini para chat_id=%s", payload.chat_id)
             raise HTTPException(status_code=502, detail=f"Error al consultar Gemini: {exc}") from exc
 
-        save_processed_chat(payload.chat_id, payload.raw_text, result)
+        if not payload.dry_run:
+            save_processed_chat(payload.chat_id, payload.raw_text, result)
 
         if result.alerta_franco:
             entry = log_alert(payload.chat_id, result.motivo_alerta)
             logger.warning("Alerta registrada en %s -> %s", ALERTS_LOG_PATH.name, entry.strip())
 
         logger.info(
-            "chat_id=%s procesado | responder=%s | alerta_franco=%s",
+            "chat_id=%s procesado (dry_run=%s) | responder=%s | alerta_franco=%s",
             payload.chat_id,
+            payload.dry_run,
             result.responder,
             result.alerta_franco,
         )
-        response.headers["X-Chat-Status"] = "processed"
+        response.headers["X-Chat-Status"] = "dry_run" if payload.dry_run else "processed"
         return result
 
 

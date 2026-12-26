@@ -4,6 +4,7 @@
 
 const toggleEnabled = document.getElementById("toggleEnabled");
 const toggleDryRun = document.getElementById("toggleDryRun");
+const toggleAutoQueue = document.getElementById("toggleAutoQueue");
 const modeBadge = document.getElementById("modeBadge");
 const killBanner = document.getElementById("killBanner");
 const killReason = document.getElementById("killReason");
@@ -12,6 +13,7 @@ const backendStatus = document.getElementById("backendStatus");
 const hoursStatus = document.getElementById("hoursStatus");
 const rateStatus = document.getElementById("rateStatus");
 const cooldownStatus = document.getElementById("cooldownStatus");
+const queueSummary = document.getElementById("queueSummary");
 const lastStatus = document.getElementById("lastStatus");
 
 function sendBg(payload) {
@@ -33,6 +35,7 @@ function renderState(env) {
   toggleEnabled.checked = Boolean(state.enabled);
   toggleEnabled.disabled = Boolean(state.killSwitchTriggered);
   toggleDryRun.checked = Boolean(state.dryRun);
+  toggleAutoQueue.checked = Boolean(state.autoQueueCdi);
 
   if (state.killSwitchTriggered) {
     modeBadge.textContent = "KILL";
@@ -65,6 +68,13 @@ function renderState(env) {
   } else {
     cooldownStatus.textContent = "Lista";
     cooldownStatus.className = "metric-value ok";
+  }
+
+  if (queueSummary) {
+    queueSummary.textContent = state.autoQueueCdi
+      ? state.queueSummary || "Escaneando..."
+      : "Apagada";
+    queueSummary.className = `metric-value ${state.autoQueueCdi ? "ok" : ""}`;
   }
 
   lastStatus.textContent = state.lastStatus || "Sin actividad reciente.";
@@ -103,6 +113,16 @@ toggleDryRun.addEventListener("change", async () => {
   const res = await sendBg({
     type: "UPDATE_SETTINGS",
     dryRun: toggleDryRun.checked,
+  });
+  if (res.state) {
+    renderState(res);
+  }
+});
+
+toggleAutoQueue.addEventListener("change", async () => {
+  const res = await sendBg({
+    type: "UPDATE_SETTINGS",
+    autoQueueCdi: toggleAutoQueue.checked,
   });
   if (res.state) {
     renderState(res);

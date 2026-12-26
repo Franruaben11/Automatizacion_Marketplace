@@ -140,6 +140,10 @@ input:checked + .slider-amber {
   background: #d97706;
 }
 
+input:checked + .slider-blue {
+  background: #2563eb;
+}
+
 input:checked + .slider::before {
   transform: translateX(18px);
 }

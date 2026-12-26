@@ -48,6 +48,19 @@
           <span class="slider slider-amber"></span>
         </label>
       </div>
+
+      <div class="divider"></div>
+
+      <div class="row-toggle">
+        <div>
+          <div class="label">Recorrer pendientes CDI</div>
+          <div class="hint">Abre 1 por 1 no leídos de CDI (ignora el resto)</div>
+        </div>
+        <label class="switch">
+          <input id="toggleAutoQueue" type="checkbox" />
+          <span class="slider slider-blue"></span>
+        </label>
+      </div>
     </section>
 
     <section class="card metrics">
@@ -66,6 +79,10 @@
       <div class="metric">
         <span class="metric-label">Pausa aleatoria (45–150s)</span>
         <span id="cooldownStatus" class="metric-value">Lista</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Cola pendientes CDI</span>
+        <span id="queueSummary" class="metric-value">Apagada</span>
       </div>
     </section>
 
