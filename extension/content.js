@@ -7,7 +7,7 @@
  * - Inserción en el editor Lexical mediante eventos nativos (ClipboardEvent paste /
  *   document.execCommand("insertText")), NUNCA mutando innerText/textContent directo.
  * - Modo DRY_RUN = true por defecto (inserta borrador sin enviar).
- * - Cola de a 1 chat por vez con pausa aleatoria de 45–150s, tope de 15/hora y horario 08:00–23:30.
+ * - Cola de a 1 chat por vez con pausa aleatoria de 45–150s, tope de 35/hora y horario 08:00–23:30.
  * - No interviene si el último mensaje es del vendedor o si el usuario está tipeando.
  * - Kill Switch inmediato ante CAPTCHA, checkpoint, login, bloqueo temporal o error de envío.
  */
@@ -38,6 +38,15 @@
   const chatDebounceState = new Map();
   // Chats abiertos desde la lista lateral cuyo último mensaje ya tenía >= 2 min de antigüedad
   const preAgedChatIds = new Set();
+  try {
+    const savedPreAged = sessionStorage.getItem("mp_preaged_chat");
+    if (savedPreAged) {
+      preAgedChatIds.add(savedPreAged);
+      sessionStorage.removeItem("mp_preaged_chat");
+    }
+  } catch {
+    // Ignorar si sessionStorage no está disponible
+  }
   // Firmas de ítems laterales ya visitados/revisados (chatId::textoLateral) para no re-abrir en bucle
   const visitedSidebarSignatures = new Set();
   // Chats ya confirmados como respondidos en esta sesión (chatId -> texto lateral al responder)
@@ -509,6 +518,55 @@
     return false;
   }
 
+  function isCurrentSidebarItemFromSeller(chatId) {
+    if (!chatId) return false;
+    const links = Array.from(
+      document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/messages/marketplace/t/"]')
+    );
+    for (const link of links) {
+      if (extractChatIdFromHref(link.href) !== chatId) continue;
+      if (!isInLeftSidebarGeometry(link)) continue;
+      const rowContainer = link.closest('[role="row"]') || link;
+      const text = normalizeSpace(rowContainer.textContent);
+      if (/(?:^|\s)(?:t[uú]:|vos:|you:|enviaste\b|you\s+sent\b)/i.test(text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasSellerBubbleStyle(el, stopAtEl) {
+    let cur = el;
+    for (let depth = 0; depth < 6 && cur && cur !== stopAtEl; depth += 1) {
+      const style = getComputedStyle(cur);
+      const bg = style.backgroundColor || "";
+      const bgImg = style.backgroundImage || "";
+
+      // Las burbujas propias en Messenger usan fondo de color saturado (azul/violeta/gradiente),
+      // mientras que las del comprador son gris claro neutro (r≈g≈b) o transparentes.
+      if (bgImg && bgImg.includes("gradient")) {
+        return true;
+      }
+      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (m) {
+        const r = parseInt(m[1], 10);
+        const g = parseInt(m[2], 10);
+        const b = parseInt(m[3], 10);
+        const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+        if (a > 0.5) {
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          // Color claramente saturado (azul/violeta/índigo propio de Messenger, no gris neutro)
+          if (maxC - minC >= 45 && b >= 120) {
+            return true;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function rememberAnsweredChatInSidebar(chatId) {
     if (!chatId) return;
     const links = Array.from(
@@ -536,10 +594,40 @@
 
   function clickSidebarElement(targetEl) {
     targetEl.scrollIntoView({ block: "nearest" });
-    const opts = { bubbles: true, cancelable: true, view: window };
-    targetEl.dispatchEvent(new MouseEvent("mousedown", opts));
-    targetEl.dispatchEvent(new MouseEvent("mouseup", opts));
-    targetEl.click();
+    if (typeof targetEl.focus === "function") {
+      targetEl.focus({ preventScroll: true });
+    }
+    const r = targetEl.getBoundingClientRect();
+    const clientX = Math.round(r.left + Math.min(r.width * 0.4, 80));
+    const clientY = Math.round(r.top + r.height / 2);
+    const common = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      button: 0,
+      buttons: 1,
+      clientX,
+      clientY,
+    };
+
+    try {
+      targetEl.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+    } catch {
+      // Ignorar si PointerEvent no está disponible
+    }
+    targetEl.dispatchEvent(new MouseEvent("mousedown", common));
+    try {
+      targetEl.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+    } catch {
+      // Ignorar
+    }
+    targetEl.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
+    if (typeof targetEl.click === "function") {
+      targetEl.click();
+    } else {
+      targetEl.dispatchEvent(new MouseEvent("click", { ...common, buttons: 0 }));
+    }
   }
 
   /**
@@ -591,6 +679,7 @@
 
       candidates.push({
         clickTarget: link,
+        href: link.href || null,
         itemChatId,
         sidebarSig,
         ageMin: extractSidebarAgeMinutes(itemText),
@@ -625,12 +714,18 @@
 
         if (visitedSidebarSignatures.has(rowKey)) continue;
 
-        const innerLink = row.querySelector('a[href*="/messages/"], [role="link"], [role="button"]');
-        const itemChatId = innerLink && innerLink.href ? extractChatIdFromHref(innerLink.href) : null;
+        // Nunca apuntar a [role="button"] (puede ser el botón "..." de opciones de la fila)
+        const innerLink =
+          row.querySelector('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/messages/marketplace/t/"]') ||
+          row.querySelector('[role="link"]') ||
+          row.querySelector('[role="gridcell"]');
+        const href = innerLink && innerLink.href ? innerLink.href : null;
+        const itemChatId = href ? extractChatIdFromHref(href) : null;
         if (itemChatId && itemChatId === currentChatId) continue;
 
         candidates.push({
           clickTarget: innerLink || row,
+          href,
           itemChatId,
           sidebarSig: rowKey,
           ageMin: extractSidebarAgeMinutes(itemText),
@@ -699,7 +794,6 @@
       return true;
     }
 
-    visitedSidebarSignatures.add(nextItem.sidebarSig);
     if (nextItem.itemChatId) {
       if (nextItem.ageMin >= 2) {
         preAgedChatIds.add(nextItem.itemChatId);
@@ -712,6 +806,7 @@
     await reportStatus(`Cola CDI: abriendo ${nextItem.label}...`, summaryText);
     console.info(LOG_PREFIX, "Abriendo siguiente chat pendiente CDI:", {
       chatId: nextItem.itemChatId,
+      href: nextItem.href,
       ageMin: nextItem.ageMin,
       label: nextItem.label,
       stats,
@@ -723,6 +818,49 @@
     } finally {
       internalMutationInProgress = false;
     }
+
+    // Verificar si React cambió efectivamente de chat; si no cambió, probar clic en el texto interno antes de usar href
+    await sleep(1400);
+    let afterClickChatId = extractChatId();
+    if (afterClickChatId && afterClickChatId !== currentChatId) {
+      visitedSidebarSignatures.add(nextItem.sidebarSig);
+      return true;
+    }
+
+    const innerSpan = nextItem.clickTarget.querySelector("span");
+    if (innerSpan) {
+      internalMutationInProgress = true;
+      try {
+        clickSidebarElement(innerSpan);
+      } finally {
+        internalMutationInProgress = false;
+      }
+      await sleep(1400);
+      afterClickChatId = extractChatId();
+      if (afterClickChatId && afterClickChatId !== currentChatId) {
+        visitedSidebarSignatures.add(nextItem.sidebarSig);
+        return true;
+      }
+    }
+
+    // Último fallback si el router SPA ignoró el clic sintético
+    if (nextItem.href && nextItem.href.startsWith("https://www.facebook.com/messages/")) {
+      try {
+        if (nextItem.itemChatId && nextItem.ageMin >= 2) {
+          sessionStorage.setItem("mp_preaged_chat", nextItem.itemChatId);
+        }
+      } catch {
+        // Ignorar
+      }
+      await reportStatus(`Cola CDI: navegando a ${nextItem.label}...`, summaryText);
+      window.location.assign(nextItem.href);
+      return true;
+    }
+
+    await reportStatus(
+      `Cola CDI: el clic en ${nextItem.label.split("·")[0].trim()} no cambió de chat (sin href).`,
+      summaryText
+    );
     return true;
   }
 
@@ -753,6 +891,8 @@
 
   const UI_CHROME_TEXT_PATTERNS = [
     /^view\s+buyer$/i,
+    /^mark\s+as\s+sold$/i,
+    /^marcar\s+como\s+vendido$/i,
     /^more\s+options$/i,
     /^ver\s+comprador$/i,
     /^m[aá]s\s+opciones$/i,
@@ -768,12 +908,17 @@
     /^react$/i,
     /^more$/i,
     /^marketplace$/i,
-    /^enviado$/i,
-    /^entregado$/i,
-    /^visto(?:\s+por.*)?$/i,
-    /^sent$/i,
-    /^delivered$/i,
-    /^seen(?:\s+by.*)?$/i,
+    /^message\s+sent$/i,
+    /^mensaje\s+enviado$/i,
+    /^enviado(?:\s+.*)?$/i,
+    /^entregado(?:\s+.*)?$/i,
+    /^visto(?:\s+.*)?$/i,
+    /^sent(?:\s+.*)?$/i,
+    /^delivered(?:\s+.*)?$/i,
+    /^seen(?:\s+.*)?$/i,
+    /^hace\s+\d+\s*(?:seg|s|min|m|h|hs|hora|horas|d|d[ií]a|d[ií]as|sem)\b/i,
+    /^\d+\s*(?:s|m|min|h|d|w)\s+ago$/i,
+    /^\d{1,2}[:.]\d{2}\s*(?:am|pm|a\.?\s*m\.?|p\.?\s*m\.?)?$/i,
     /^personalizar\s+chat$/i,
     /^miembros\s+del\s+chat$/i,
     /^multimedia,\s+archivos\s+y\s+enlaces$/i,
@@ -922,8 +1067,9 @@
       return "buyer";
     }
 
-    // 4. Alineación geométrica de la burbuja principal dentro del contenedor de mensajes
+    // 4. Estilo de burbuja propia (azul/violeta/gradiente) y alineación relativa a rowEl (no al panel derecho)
     const bubbleCandidates = getLeafDirAutoNodes(rowEl).filter((el) => {
+      if (el.closest('[role="textbox"]')) return false;
       const t = normalizeSpace(el.textContent);
       if (!t || isUiChromeText(t)) return false;
       const r = el.getBoundingClientRect();
@@ -931,14 +1077,22 @@
     });
 
     if (bubbleCandidates.length > 0) {
-      const rect = bubbleCandidates[0].getBoundingClientRect();
-      const elCenter = (rect.left + rect.right) / 2;
-      const gridCenter = gridRect.left + gridRect.width / 2;
-
-      if (elCenter > gridCenter + gridRect.width * 0.1 && rect.right > gridRect.right - 140) {
+      // 4a. Si alguna burbuja de esta fila tiene fondo saturado azul/violeta/gradiente -> es del vendedor
+      if (bubbleCandidates.some((el) => hasSellerBubbleStyle(el, rowEl))) {
         return "seller";
       }
-      if (elCenter < gridCenter - gridRect.width * 0.05) {
+
+      // 4b. Comparar márgenes dentro de la propia fila (inmune al panel derecho "Personalizar chat")
+      const rowRect = rowEl.getBoundingClientRect();
+      const refRect = rowRect.width > 200 ? rowRect : gridRect;
+      const rect = bubbleCandidates[0].getBoundingClientRect();
+      const leftGap = rect.left - refRect.left;
+      const rightGap = refRect.right - rect.right;
+
+      if (leftGap > rightGap + 40 && rightGap < 160) {
+        return "seller";
+      }
+      if (rightGap > leftGap + 40) {
         return "buyer";
       }
     }
@@ -1050,19 +1204,36 @@
         lastSpeaker = "buyer";
         messages.push(`Comprador: ${text}`);
       } else {
-        lastSpeaker = "unknown";
+        // Nunca dejar que una línea corta de metadatos/estado pise un lastSpeaker="seller" confirmado
+        if (lastSpeaker !== "seller" || text.length >= 40) {
+          lastSpeaker = "unknown";
+        }
         messages.push(`Mensaje: ${text}`);
       }
     }
 
     // Último recurso si rows estuvo vacío pero existen bloques [dir="auto"] visibles en el área de mensajes
     if (messages.length === 0) {
-      const fallbackTexts = extractCleanTextsFromRow(messageGrid).filter(
-        (t) => !headingTexts.includes(t) && !/^ARS[\d.,]+/i.test(t)
-      );
-      for (const t of fallbackTexts.slice(-10)) {
-        lastSpeaker = "buyer";
-        messages.push(`Comprador: ${t}`);
+      const leafNodes = getLeafDirAutoNodes(messageGrid).filter((el) => {
+        if (el.closest('[role="textbox"]')) return false;
+        const t = normalizeSpace(el.textContent);
+        if (!t || isUiChromeText(t)) return false;
+        if (headingTexts.includes(t) || /^ARS[\d.,]+/i.test(t)) return false;
+        return isElementVisible(el);
+      });
+
+      const seenFallback = new Set();
+      for (const el of leafNodes.slice(-15)) {
+        const t = normalizeSpace(el.textContent);
+        if (seenFallback.has(t)) continue;
+        seenFallback.add(t);
+        if (hasSellerBubbleStyle(el, messageGrid)) {
+          lastSpeaker = "seller";
+          messages.push(`Vendedor (Vos): ${t}`);
+        } else {
+          lastSpeaker = "buyer";
+          messages.push(`Comprador: ${t}`);
+        }
       }
     }
 
@@ -1217,7 +1388,7 @@
           break;
         }
 
-        // 2. Consultar estado, horario (08:00-23:30), tope horario (15/h) y cooldown (45-150s)
+        // 2. Consultar estado, horario (08:00-23:30), tope horario (35/h) y cooldown (45-150s)
         const stateEnv = await sendBgMessage({ type: "GET_STATE" });
         if (!stateEnv.ok || !stateEnv.state) break;
 
@@ -1495,7 +1666,7 @@
       );
       return;
     }
-    if (convo.isLastFromSeller) {
+    if (convo.isLastFromSeller || isCurrentSidebarItemFromSeller(chatId)) {
       chatDebounceState.delete(chatId);
       preAgedChatIds.delete(chatId);
       rememberAnsweredChatInSidebar(chatId);

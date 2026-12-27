@@ -1,12 +1,12 @@
 /**
  * Service Worker MV3 — Marketplace Copiloto Local
  * Centraliza llamadas al backend local (http://127.0.0.1:8000), estado persistente,
- * límite horario (15/h), horario activo (08:00-23:30), pausa aleatoria (45-150s),
+ * límite horario (35/h), horario activo (08:00-23:30), pausa aleatoria (45-150s),
  * Kill Switch inmediato y notificaciones de escritorio (chrome.notifications).
  */
 
 const BACKEND_URL = "http://127.0.0.1:8000";
-const MAX_MESSAGES_PER_HOUR = 15;
+const MAX_MESSAGES_PER_HOUR = 35;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const MIN_DELAY_SEC = 45;
 const MAX_DELAY_SEC = 150;
@@ -309,7 +309,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           }
           if (state.actionTimestamps.length >= MAX_MESSAGES_PER_HOUR) {
             await setState({ lastStatus: `Tope horario alcanzado (${MAX_MESSAGES_PER_HOUR}/h).` });
-            sendResponse({ ok: false, blocked: "rate_limit", error: "Tope de 15 mensajes/hora alcanzado." });
+            sendResponse({
+              ok: false,
+              blocked: "rate_limit",
+              error: `Tope de ${MAX_MESSAGES_PER_HOUR} mensajes/hora alcanzado.`,
+            });
             return;
           }
           if (now < state.nextAllowedAt) {

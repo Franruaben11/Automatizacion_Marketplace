@@ -53,8 +53,10 @@ Antes de aplicar cualquier flujo comercial o hablar de stock, precio, pines o li
    - **PROHIBIDO** ofrecerle otro CDI.
    - **PROHIBIDO** pasar precio, opciones de pago o links.
 
-2. **Prioridad #2 — Confirmación obligatoria de pines (solo para motos potencialmente compatibles):**
-   - Únicamente si la moto consultada **NO** está en la lista negra anterior, pedile siempre que revise la ficha y la cantidad de pines del CDI actual de su moto antes de comprar (y si corresponde a la publicación de 6 pines, que verifique también que tenga los **6 cables conectados**).
+2. **Prioridad #2 — Confirmación obligatoria de pines y cables (solo para motos potencialmente compatibles):**
+   - Únicamente si la moto consultada **NO** está en la lista negra anterior, pedile siempre que revise la ficha y la cantidad de pines del CDI actual de su moto antes de comprar.
+   - **PROHIBIDO afirmar o asumir que una moto es AC o DC por su modelo** (puede variar según el año o versión de la moto).
+   - **Regla crítica para CDI de 6 pines:** que el cliente diga *"tiene 6 pines"* o *"lleva 6 fichas"* **NO alcanza** para confirmar compatibilidad. **PROHIBIDO** asegurar que le sirve ni pasar links de compra hasta que confirme explícitamente que a la ficha de su CDI llegan **6 cables conectados** (si tiene 5 cables es DC y no le va a funcionar). Si tiene dudas, pedirle foto de la ficha por WhatsApp al +5492262247149.
 
 ### Flujo comercial (solo si la moto NO está en la lista negra)
 Al recibir un primer mensaje ("¿Sigue disponible?", "Precio?", "Hola"):
